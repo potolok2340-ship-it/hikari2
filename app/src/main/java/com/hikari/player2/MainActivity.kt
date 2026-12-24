@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
             val items = uris.map { MediaItem.fromUri(it) }
+            // Ключевое: устанавливаем весь плейлист и стартуем с 0
             player.setMediaItems(items, 0, 0)
             player.prepare()
             player.play()
@@ -50,7 +51,21 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         player = ExoPlayer.Builder(this).build()
+
+        // Автоматическое переключение по кругу (можно убрать, если не нужно)
+        player.repeatMode = Player.REPEAT_MODE_ALL
+
+        // Слушатель, который страхует переключение
+        player.addListener(object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                // Если после перехода плеер не играет — принудительно запускаем
+                if (mediaItem != null && !player.isPlaying) {
+                    player.play()
+                }
+            }
+        })
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
@@ -90,6 +105,12 @@ fun AppScreen(player: ExoPlayer, onPickFiles: () -> Unit) {
                     ?: mediaItem?.mediaMetadata?.title?.toString()
                     ?: "Неизвестный трек"
                 currentIndex = player.currentMediaItemIndex
+
+                // Страховка: если плеер встал в IDLE после перехода — готовим и играем
+                if (player.playbackState == Player.STATE_IDLE && player.currentMediaItem != null) {
+                    player.prepare()
+                    player.play()
+                }
             }
         }
         player.addListener(listener)
