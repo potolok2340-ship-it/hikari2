@@ -34,7 +34,9 @@ val SpotifyBlack = Color(0xFF121212)
 val SpotifyDark = Color(0xFF181818)
 val SpotifyCard = Color(0xFF282828)
 val HikariAccent = Color(0xFF1DB954)
-val SpotifyGray = Color(0xFFB3B3B3)class MainActivity : ComponentActivity() {
+val SpotifyGray = Color(0xFFB3B3B3)
+
+class MainActivity : ComponentActivity() {
 
     private lateinit var player: ExoPlayer
 
@@ -102,7 +104,9 @@ val SpotifyGray = Color(0xFFB3B3B3)class MainActivity : ComponentActivity() {
             }
         } catch (_: Exception) {}
         return result
-    }    override fun onCreate(savedInstanceState: Bundle?) {
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         player = ExoPlayer.Builder(this).build()
@@ -167,7 +171,9 @@ fun AppScreen(
     var isPlaying by remember { mutableStateOf(false) }
     var currentIndex by remember { mutableStateOf(-1) }
     var showFullPlayer by remember { mutableStateOf(false) }
-    var refresh by remember { mutableStateOf(0) }    DisposableEffect(player) {
+    var refresh by remember { mutableStateOf(0) }
+
+    DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
@@ -283,7 +289,9 @@ fun AppScreen(
             onClose = { showFullPlayer = false }
         )
     }
-}@Composable
+}
+
+@Composable
 fun MiniPlayer(
     title: String,
     isPlaying: Boolean,
