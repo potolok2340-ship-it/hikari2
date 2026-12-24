@@ -2,7 +2,6 @@ package com.hikari.player2
 
 import android.Manifest
 import android.content.ComponentName
-import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -31,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -43,33 +43,54 @@ val SpotifyCard = Color(0xFF282828)
 val HikariAccent = Color(0xFF1DB954)
 val SpotifyGray = Color(0xFFB3B3B3)
 
-data class Track(val name: String, val uri: Uri)
+data class Track(val name: String, val uri: Uri, val isVideo: Boolean)
 
 class MainActivity : ComponentActivity() {
 
-    private var controller: MediaController? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
-
+    private val controllerState = mutableStateOf<MediaController?>(null)
     private val tracksState = mutableStateListOf<Track>()
 
     private val requestPerm = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
         scanDevice()
+        pushToPlayer()
     }
 
     private fun connectController() {
         val token = SessionToken(this, ComponentName(this, PlayerService::class.java))
         controllerFuture = MediaController.Builder(this, token).buildAsync()
         controllerFuture?.addListener({
-            controller = controllerFuture?.get()
+            controllerState.value = controllerFuture?.get()
+            pushToPlayer()
         }, MoreExecutors.directExecutor())
+    }
+
+    private fun pushToPlayer() {
+        val c = controllerState.value ?: return
+        if (tracksState.isEmpty()) return
+        val items = tracksState.map { t ->
+            MediaItem.Builder()
+                .setUri(t.uri)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(t.name)
+                        .setArtist("Hikari 2")
+                        .build()
+                )
+                .build()
+        }
+        if (c.mediaItemCount != items.size) {
+            c.setMediaItems(items, 0, 0)
+            c.repeatMode = Player.REPEAT_MODE_ALL
+            c.prepare()
+        }
     }
 
     private fun scanDevice() {
         tracksState.clear()
 
-        // Аудио
         val audioProjection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.DISPLAY_NAME
@@ -87,11 +108,10 @@ class MainActivity : ComponentActivity() {
                 val uri = Uri.withAppendedPath(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id.toString()
                 )
-                tracksState.add(Track(name, uri))
+                tracksState.add(Track(name, uri, false))
             }
         }
 
-        // Видео
         val videoProjection = arrayOf(
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DISPLAY_NAME
@@ -109,15 +129,12 @@ class MainActivity : ComponentActivity() {
                 val uri = Uri.withAppendedPath(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id.toString()
                 )
-                tracksState.add(Track(name, uri))
+                tracksState.add(Track(name, uri, true))
             }
         }
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
+    }    override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Запрос разрешений
         val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             arrayOf(
                 Manifest.permission.READ_MEDIA_AUDIO,
@@ -146,8 +163,11 @@ class MainActivity : ComponentActivity() {
             )) {
                 AppScreen(
                     tracks = tracksState,
-                    controller = controller,
-                    onRescan = { scanDevice() }
+                    controller = controllerState.value,
+                    onRescan = {
+                        scanDevice()
+                        pushToPlayer()
+                    }
                 )
             }
         }
@@ -155,9 +175,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        controllerFuture?.let {
-            MediaController.releaseFuture(it)
-        }
+        controllerFuture?.let { MediaController.releaseFuture(it) }
     }
 }
 
@@ -181,21 +199,33 @@ fun AppScreen(
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 val idx = controller.currentMediaItemIndex
-                currentTitle = tracks.getOrNull(idx)?.name
-                    ?: mediaItem?.localConfiguration?.uri?.lastPathSegment
+                currentTitle = mediaItem?.mediaMetadata?.title?.toString()
+                    ?: tracks.getOrNull(idx)?.name
                     ?: "Неизвестный трек"
                 currentIndex = idx
             }
         }
         controller.addListener(listener)
+        currentTitle = controller.currentMediaItem?.mediaMetadata?.title?.toString()
+            ?: "Ничего не играет"
 
-        onDispose {
-            controller.removeListener(listener)
-        }
+        onDispose { controller.removeListener(listener) }
     }
 
     Scaffold(
-        containerColor = SpotifyBlack
+        containerColor = SpotifyBlack,
+        bottomBar = {
+            MiniPlayer(
+                title = currentTitle,
+                isPlaying = isPlaying,
+                onPlayPause = {
+                    controller?.let {
+                        if (it.isPlaying) it.pause() else it.play()
+                    }
+                },
+                onNext = { controller?.seekToNextMediaItem() }
+            )
+        }
     ) { padding ->
         LazyColumn(
             modifier = Modifier
@@ -237,22 +267,21 @@ fun AppScreen(
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (selected) SpotifyCard else Color.Transparent)
                         .clickable {
-                            controller?.let { c ->
-                                val items = tracks.map { MediaItem.fromUri(it.uri) }
-                                if (c.mediaItemCount != items.size) {
-                                    c.setMediaItems(items, i, 0)
-                                } else {
-                                    c.seekTo(i, 0)
-                                }
-                                c.prepare()
-                                c.play()
+                            val c = controller ?: return@clickable
+                            val items = tracks.map { MediaItem.fromUri(it.uri) }
+                            if (c.mediaItemCount != items.size) {
+                                c.setMediaItems(items, i, 0)
+                            } else {
+                                c.seekTo(i, 0)
                             }
+                            c.prepare()
+                            c.play()
                         }
                         .padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        if (selected && isPlaying) Icons.Default.MusicNote else Icons.Default.Audiotrack,
+                        if (track.isVideo) Icons.Default.Movie else Icons.Default.MusicNote,
                         null,
                         tint = if (selected) HikariAccent else SpotifyGray
                     )
@@ -263,6 +292,46 @@ fun AppScreen(
             }
 
             item { Spacer(Modifier.height(100.dp)) }
+        }
+    }
+}
+
+@Composable
+fun MiniPlayer(
+    title: String,
+    isPlaying: Boolean,
+    onPlayPause: () -> Unit,
+    onNext: () -> Unit
+) {
+    Surface(color = SpotifyCard, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(HikariAccent),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.MusicNote, null, tint = Color.Black)
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, color = Color.White, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                Text("Hikari 2", color = SpotifyGray, fontSize = 12.sp)
+            }
+            IconButton(onClick = onPlayPause) {
+                Icon(
+                    if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    null, tint = Color.White
+                )
+            }
+            IconButton(onClick = onNext) {
+                Icon(Icons.Default.SkipNext, null, tint = Color.White)
+            }
         }
     }
 }
