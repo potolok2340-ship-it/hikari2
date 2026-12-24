@@ -1,7 +1,10 @@
 package com.hikari.player2
 
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,38 +34,84 @@ val SpotifyBlack = Color(0xFF121212)
 val SpotifyDark = Color(0xFF181818)
 val SpotifyCard = Color(0xFF282828)
 val HikariAccent = Color(0xFF1DB954)
-val SpotifyGray = Color(0xFFB3B3B3)
-
-class MainActivity : ComponentActivity() {
+val SpotifyGray = Color(0xFFB3B3B3)class MainActivity : ComponentActivity() {
 
     private lateinit var player: ExoPlayer
 
-    private val pickFiles = registerForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) {
-            val items = uris.map { MediaItem.fromUri(it) }
-            // Ключевое: устанавливаем весь плейлист и стартуем с 0
-            player.setMediaItems(items, 0, 0)
-            player.prepare()
-            player.play()
+    private val pickFile = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val item = MediaItem.fromUri(uri)
+            if (player.mediaItemCount == 0) {
+                player.setMediaItems(listOf(item), 0, 0)
+                player.prepare()
+                player.playWhenReady = true
+            } else {
+                player.addMediaItem(item)
+                player.prepare()
+            }
         }
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
+    private val pickFolder = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) {
+            val files = scanFolder(treeUri)
+            if (files.isNotEmpty()) {
+                val newItems = files.map { MediaItem.fromUri(it) }
+                if (player.mediaItemCount == 0) {
+                    player.setMediaItems(newItems, 0, 0)
+                    player.prepare()
+                    player.playWhenReady = true
+                } else {
+                    player.addMediaItems(newItems)
+                    player.prepare()
+                }
+            }
+        }
+    }
+
+    private fun scanFolder(treeUri: Uri): List<Uri> {
+        val result = mutableListOf<Uri>()
+        try {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri, docId
+            )
+            contentResolver.query(childrenUri, arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            ), null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val id = cursor.getString(0)
+                    val mime = cursor.getString(1)
+                    if (mime.startsWith("audio/") || mime.startsWith("video/")) {
+                        val fileUri = DocumentsContract.buildDocumentUriUsingTree(
+                            treeUri, id
+                        )
+                        result.add(fileUri)
+                    } else if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        val subUri = DocumentsContract.buildDocumentUriUsingTree(
+                            treeUri, id
+                        )
+                        result.addAll(scanFolder(subUri))
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return result
+    }    override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         player = ExoPlayer.Builder(this).build()
-
-        // Автоматическое переключение по кругу (можно убрать, если не нужно)
         player.repeatMode = Player.REPEAT_MODE_ALL
 
-        // Слушатель, который страхует переключение
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                // Если после перехода плеер не играет — принудительно запускаем
-                if (mediaItem != null && !player.isPlaying) {
-                    player.play()
+                if (mediaItem != null) {
+                    player.playWhenReady = true
                 }
             }
         })
@@ -75,7 +124,9 @@ class MainActivity : ComponentActivity() {
             )) {
                 AppScreen(
                     player = player,
-                    onPickFiles = { pickFiles.launch(arrayOf("*/*")) }
+                    onPickFile = { pickFile.launch(arrayOf("*/*")) },
+                    onPickFolder = { pickFolder.launch(null) },
+                    context = this
                 )
             }
         }
@@ -87,30 +138,47 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+fun getFileName(uri: Uri?, context: Context): String {
+    if (uri == null) return "Неизвестный трек"
+    var name = uri.lastPathSegment ?: "Трек"
+    try {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val displayName = cursor.getString(idx)
+                    if (!displayName.isNullOrEmpty()) name = displayName
+                }
+            }
+        }
+    } catch (_: Exception) {}
+    return name
+}
+
 @Composable
-fun AppScreen(player: ExoPlayer, onPickFiles: () -> Unit) {
+fun AppScreen(
+    player: ExoPlayer,
+    onPickFile: () -> Unit,
+    onPickFolder: () -> Unit,
+    context: Context
+) {
 
     var currentTitle by remember { mutableStateOf("Ничего не играет") }
     var isPlaying by remember { mutableStateOf(false) }
     var currentIndex by remember { mutableStateOf(-1) }
     var showFullPlayer by remember { mutableStateOf(false) }
-
-    DisposableEffect(player) {
+    var refresh by remember { mutableStateOf(0) }    DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                currentTitle = mediaItem?.localConfiguration?.uri?.lastPathSegment
-                    ?: mediaItem?.mediaMetadata?.title?.toString()
-                    ?: "Неизвестный трек"
+                val uri = mediaItem?.localConfiguration?.uri
+                currentTitle = getFileName(uri, context)
                 currentIndex = player.currentMediaItemIndex
-
-                // Страховка: если плеер встал в IDLE после перехода — готовим и играем
-                if (player.playbackState == Player.STATE_IDLE && player.currentMediaItem != null) {
-                    player.prepare()
-                    player.play()
-                }
+            }
+            override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                refresh++
             }
         }
         player.addListener(listener)
@@ -147,25 +215,36 @@ fun AppScreen(player: ExoPlayer, onPickFiles: () -> Unit) {
                 Spacer(Modifier.height(16.dp))
 
                 Button(
-                    onClick = onPickFiles,
+                    onClick = onPickFile,
                     colors = ButtonDefaults.buttonColors(containerColor = HikariAccent),
                     shape = RoundedCornerShape(24.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Default.Add, null, tint = Color.Black)
                     Spacer(Modifier.width(8.dp))
-                    Text("Добавить файлы", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Добавить файл", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onPickFolder,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = HikariAccent)
+                ) {
+                    Icon(Icons.Default.Folder, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Добавить папку")
                 }
                 Spacer(Modifier.height(24.dp))
-                Text("Плейлист", color = Color.White,
+                Text("Плейлист (${player.mediaItemCount})", color = Color.White,
                     fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(8.dp))
             }
 
             val count = player.mediaItemCount
-            items(count) { i ->
+            items(count, key = { it to refresh }) { i ->
                 val item = player.getMediaItemAt(i)
-                val name = item.localConfiguration?.uri?.lastPathSegment ?: "Трек ${i + 1}"
+                val name = getFileName(item.localConfiguration?.uri, context)
                 val selected = i == currentIndex
                 Row(
                     modifier = Modifier
@@ -174,7 +253,7 @@ fun AppScreen(player: ExoPlayer, onPickFiles: () -> Unit) {
                         .background(if (selected) SpotifyCard else Color.Transparent)
                         .clickable {
                             player.seekTo(i, 0)
-                            player.play()
+                            player.playWhenReady = true
                         }
                         .padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -204,9 +283,7 @@ fun AppScreen(player: ExoPlayer, onPickFiles: () -> Unit) {
             onClose = { showFullPlayer = false }
         )
     }
-}
-
-@Composable
+}@Composable
 fun MiniPlayer(
     title: String,
     isPlaying: Boolean,
